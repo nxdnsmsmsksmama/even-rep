@@ -363,92 +363,92 @@ async def message_handler(event):
                 await event.reply("Account added."); await cl.disconnect(); USER_STATE.pop(uid,None)
             except Exception as e: await event.reply(f"Wrong password: {e}")
             return
-if step=='delete_phone':
-    if not text.startswith('+'): await event.reply("Phone must start with +:"); return
-    found=False
-    for d in [S_DIR,SH_DIR]:
-        for f in os.listdir(d):
-            if f.endswith(text+".session") or f.startswith(f"{uid}_{text}"):
-                os.remove(os.path.join(d,f)); found=True
-    del_sess_db(uid,text); await event.reply(f"Deleted {text}." if found else f"Not found {text}.")
-    USER_STATE.pop(uid,None); return
-if step=='startbot_target':
-    st['target']=text; st['step']='startbot_count'
-    await event.reply(f"You have {len(st.get('sessions',[]))} accounts. How many?"); return
-if step=='startbot_count':
-    try:
-        c=int(text)
-        if 1<=c<=len(st['sessions']): st['count']=c; await event.reply("Starting..."); await do_startbot(event,st); USER_STATE.pop(uid,None)
-        else: await event.reply("Invalid number:")
-    except ValueError: await event.reply("Enter number:")
-    return
-if step=='select_count':
-    try:
-        c=int(text); sess=st.get('sessions',[])
-        if 1<=c<=len(sess):
-            st['count']=c; t=st.get('type')
-            if t=='report': st['step']='target_link'; await event.reply("Enter channel @ or link:")
-            elif t=='report_post': st['step']='report_post_link'; await event.reply("Enter 1-6 post links (one per line):")
-            elif t=='report_profile': st['step']='report_profile_username'; await event.reply("Enter target @username:")
-            elif t=='report_bot': st['step']='report_bot_target'; await event.reply("Enter bot @ or link:")
-            elif t=='report_account': st['step']='report_account_target'; await event.reply("Enter target @username:")
-            elif t=='manual_report':
-                if uid in MANUAL_DATES and MANUAL_DATES[uid]==date.today(): await event.reply("Manual report once per day."); USER_STATE.pop(uid,None); return
-                st['step']='manual_report_target'; await event.reply("Enter target @username:")
-            elif t=='notoscam': st['step']='enter_message'; await event.reply("Enter message for @notoscam:")
-            elif t=='blackuser': st['step']='enter_username'; await event.reply("Enter @username to block:")
-            elif t=='reaction': st['step']='post_link'; await event.reply("Enter post link (t.me/channel/123):")
-        else: await event.reply(f"Enter 1-{len(sess)}:")
-    except ValueError: await event.reply("Enter number:")
-    return
-if step in ['target_link','report_profile_username','report_bot_target','report_account_target','manual_report_target']:
-    if step=='target_link' and not (text.startswith("@") or "t.me/" in text): await event.reply("Enter valid @ or link:"); return
-    if step in ['report_profile_username','report_account_target','manual_report_target'] and not text.startswith("@"): await event.reply("Must start with @:"); return
-    if step=='report_bot_target' and not (text.startswith("@") or "t.me/" in text): await event.reply("Enter valid bot @ or link:"); return
-    if step=='manual_report_target': st['target']=text; st['step']='manual_reason'; await event.reply("Select reason:",buttons=reason_kb())
-    else: st['username' if step=='report_profile_username' else 'target']=text; st['step']='reason'; await event.reply("Select reason:",buttons=reason_kb())
-    return
-if step=='report_post_link':
-    links=[l.strip() for l in text.split('\n') if l.strip()]
-    if not links or len(links)>6 or any("t.me/" not in l for l in links): await event.reply("Enter 1 to 6 t.me links:"); return
-    st['post_links']=links; st['step']='reason'; await event.reply("Select reason:",buttons=reason_kb()); return
-if step=='count_per_account':
-    try:
-        cpa=int(text)
-        if 1<=cpa<=50: st['count_per_account']=cpa; st['step']='select_report_type'; await event.reply("Select type:",buttons=type_kb())
-        else: await event.reply("Enter 1-50:")
-    except ValueError: await event.reply("Enter 1-50:")
-    return
-    if step in ['custom_reason','custom_reasons']:
-        rk=st['reason_key']
-        if step=='custom_reason':
-            st['custom_reason']=random.choice(SCAM) if (text=='/skip' and rk=='9') else (RR[rk][2] if text=='/skip' else text)
-        else:
-            cs=[m.strip() for m in text.split('\n') if m.strip()]
-            if text=='/skip': cs=SCAM if rk=='9' else [RR[rk][2]]*4
-            elif len(cs)<4: await event.reply("At least 4 lines:"); return
-            st['custom_reasons']=cs
-        t=st.get('type')
-        if t=='report_post': await event.reply("Reporting posts..."); await do_rpost(event,st)
-        elif t=='report_profile': await event.reply("Reporting profile..."); await do_peer(event,st,st['username'],"Report profile")
-        elif t=='report_bot': await event.reply("Reporting bot..."); await do_peer(event,st,st['target'],"Report bot")
-        elif t=='report_account': await event.reply("Reporting account..."); await do_peer(event,st,st['target'],"Report account")
-        else: await event.reply("Reporting..."); await do_peer(event,st,st['target'],"Report channel/group",need_join=True)
-        USER_STATE.pop(uid,None); return
-    if step=='manual_text':
-        if text.count('\n')<3: await event.reply("At least 4 lines:"); return
-        st['custom_text']=event.text; await event.reply("Manual report started..."); await do_manual(event,st); USER_STATE.pop(uid,None); return
-    if step=='enter_message':
-        if not text: await event.reply("Empty:"); return
-        st['message']=text; await event.reply("Sending..."); await do_noto(event,st); USER_STATE.pop(uid,None); return
-    if step=='enter_username':
-        if not text.startswith("@") or len(text)<2: await event.reply("Invalid @username:"); return
-        st['username']=text; await event.reply("Blocking..."); await do_block(event,st); USER_STATE.pop(uid,None); return
-    if step=='post_link':
-        if "t.me/" not in text: await event.reply("Enter t.me link:"); return
-        st['post_link']=text; st['step']='select_reaction'; await event.reply("Select reaction:",buttons=react_kb()); return
-finally:
-    await rel_op()
+        if step=='delete_phone':
+            if not text.startswith('+'): await event.reply("Phone must start with +:"); return
+            found=False
+            for d in [S_DIR,SH_DIR]:
+                for f in os.listdir(d):
+                    if f.endswith(text+".session") or f.startswith(f"{uid}_{text}"):
+                        os.remove(os.path.join(d,f)); found=True
+            del_sess_db(uid,text); await event.reply(f"Deleted {text}." if found else f"Not found {text}.")
+            USER_STATE.pop(uid,None); return
+        if step=='startbot_target':
+            st['target']=text; st['step']='startbot_count'
+            await event.reply(f"You have {len(st.get('sessions',[]))} accounts. How many?"); return
+        if step=='startbot_count':
+            try:
+                c=int(text)
+                if 1<=c<=len(st['sessions']): st['count']=c; await event.reply("Starting..."); await do_startbot(event,st); USER_STATE.pop(uid,None)
+                else: await event.reply("Invalid number:")
+            except ValueError: await event.reply("Enter number:")
+            return
+        if step=='select_count':
+            try:
+                c=int(text); sess=st.get('sessions',[])
+                if 1<=c<=len(sess):
+                    st['count']=c; t=st.get('type')
+                    if t=='report': st['step']='target_link'; await event.reply("Enter channel @ or link:")
+                    elif t=='report_post': st['step']='report_post_link'; await event.reply("Enter 1-6 post links (one per line):")
+                    elif t=='report_profile': st['step']='report_profile_username'; await event.reply("Enter target @username:")
+                    elif t=='report_bot': st['step']='report_bot_target'; await event.reply("Enter bot @ or link:")
+                    elif t=='report_account': st['step']='report_account_target'; await event.reply("Enter target @username:")
+                    elif t=='manual_report':
+                        if uid in MANUAL_DATES and MANUAL_DATES[uid]==date.today(): await event.reply("Manual report once per day."); USER_STATE.pop(uid,None); return
+                        st['step']='manual_report_target'; await event.reply("Enter target @username:")
+                    elif t=='notoscam': st['step']='enter_message'; await event.reply("Enter message for @notoscam:")
+                    elif t=='blackuser': st['step']='enter_username'; await event.reply("Enter @username to block:")
+                    elif t=='reaction': st['step']='post_link'; await event.reply("Enter post link (t.me/channel/123):")
+                else: await event.reply(f"Enter 1-{len(sess)}:")
+            except ValueError: await event.reply("Enter number:")
+            return
+        if step in ['target_link','report_profile_username','report_bot_target','report_account_target','manual_report_target']:
+            if step=='target_link' and not (text.startswith("@") or "t.me/" in text): await event.reply("Enter valid @ or link:"); return
+            if step in ['report_profile_username','report_account_target','manual_report_target'] and not text.startswith("@"): await event.reply("Must start with @:"); return
+            if step=='report_bot_target' and not (text.startswith("@") or "t.me/" in text): await event.reply("Enter valid bot @ or link:"); return
+            if step=='manual_report_target': st['target']=text; st['step']='manual_reason'; await event.reply("Select reason:",buttons=reason_kb())
+            else: st['username' if step=='report_profile_username' else 'target']=text; st['step']='reason'; await event.reply("Select reason:",buttons=reason_kb())
+            return
+        if step=='report_post_link':
+            links=[l.strip() for l in text.split('\n') if l.strip()]
+            if not links or len(links)>6 or any("t.me/" not in l for l in links): await event.reply("Enter 1 to 6 t.me links:"); return
+            st['post_links']=links; st['step']='reason'; await event.reply("Select reason:",buttons=reason_kb()); return
+        if step=='count_per_account':
+            try:
+                cpa=int(text)
+                if 1<=cpa<=50: st['count_per_account']=cpa; st['step']='select_report_type'; await event.reply("Select type:",buttons=type_kb())
+                else: await event.reply("Enter 1-50:")
+            except ValueError: await event.reply("Enter 1-50:")
+            return
+        if step in ['custom_reason','custom_reasons']:
+            rk=st['reason_key']
+            if step=='custom_reason':
+                st['custom_reason']=random.choice(SCAM) if (text=='/skip' and rk=='9') else (RR[rk][2] if text=='/skip' else text)
+            else:
+                cs=[m.strip() for m in text.split('\n') if m.strip()]
+                if text=='/skip': cs=SCAM if rk=='9' else [RR[rk][2]]*4
+                elif len(cs)<4: await event.reply("At least 4 lines:"); return
+                st['custom_reasons']=cs
+            t=st.get('type')
+            if t=='report_post': await event.reply("Reporting posts..."); await do_rpost(event,st)
+            elif t=='report_profile': await event.reply("Reporting profile..."); await do_peer(event,st,st['username'],"Report profile")
+            elif t=='report_bot': await event.reply("Reporting bot..."); await do_peer(event,st,st['target'],"Report bot")
+            elif t=='report_account': await event.reply("Reporting account..."); await do_peer(event,st,st['target'],"Report account")
+            else: await event.reply("Reporting..."); await do_peer(event,st,st['target'],"Report channel/group",need_join=True)
+            USER_STATE.pop(uid,None); return
+        if step=='manual_text':
+            if text.count('\n')<3: await event.reply("At least 4 lines:"); return
+            st['custom_text']=event.text; await event.reply("Manual report started..."); await do_manual(event,st); USER_STATE.pop(uid,None); return
+        if step=='enter_message':
+            if not text: await event.reply("Empty:"); return
+            st['message']=text; await event.reply("Sending..."); await do_noto(event,st); USER_STATE.pop(uid,None); return
+        if step=='enter_username':
+            if not text.startswith("@") or len(text)<2: await event.reply("Invalid @username:"); return
+            st['username']=text; await event.reply("Blocking..."); await do_block(event,st); USER_STATE.pop(uid,None); return
+        if step=='post_link':
+            if "t.me/" not in text: await event.reply("Enter t.me link:"); return
+            st['post_link']=text; st['step']='select_reaction'; await event.reply("Select reaction:",buttons=react_kb()); return
+    finally:
+        await rel_op()
 async def callback_handler(event):
     uid=event.sender_id; data=event.data.decode('utf-8'); now=datetime.now(pytz.timezone('Asia/Tehran'))
     if uid!=OWNER_ID and (uid not in ADMINS or ADMINS[uid]['expires']<now):
