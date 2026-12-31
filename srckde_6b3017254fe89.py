@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, date
 import pytz
 import logging
 import json
+import psycopg2
+from psycopg2.extras import Json
 from telethon import TelegramClient, events, Button, errors
 from telethon.sessions import StringSession
 from telethon.tl.functions.account import ReportPeerRequest
@@ -35,7 +37,12 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER_ID = int(os.environ["OWNER_ID"])
 REPORT_GROUP = os.environ.get("REPORT_GROUP", "-1002954867393")
 
-DATA_DIR = os.environ.get("DATA_DIR", "/data")
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if DATABASE_URL and DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+DB_ENABLED = bool(DATABASE_URL)
+
+DATA_DIR = os.environ.get("DATA_DIR", "/app/data")
 os.makedirs(DATA_DIR, exist_ok=True)
 
 SESSIONS_DIR = os.path.join(DATA_DIR, "Samsung Galaxy M31")
@@ -54,7 +61,6 @@ logging.basicConfig(
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
 
-# Also log to stdout so Railway logs are visible
 console_handler = logging.StreamHandler()
 console_handler.setLevel(logging.INFO)
 console_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
@@ -210,126 +216,148 @@ report_types = {
 }
 
 
-def create_colored_inline_button(text, callback_data, style='primary', emoji_id=None):
-    if isinstance(callback_data, str):
-        callback_data = callback_data.encode("utf-8")
-    return {
-        "text": text,
-        "callback_data": callback_data,
-        "style": style,
-        "icon_custom_emoji_id": int(emoji_id) if emoji_id else None,
-    }
+# ============================================
+# Database helpers
+# ============================================
+def get_db_conn():
+    return psycopg2.connect(DATABASE_URL)
 
 
-def create_colored_url_button(text, url, style='primary', emoji_id=None):
-    return {
-        "text": text,
-        "url": url,
-        "style": style,
-        "icon_custom_emoji_id": int(emoji_id) if emoji_id else None,
-    }
-
-
-def _telegram_style(style, emoji_id=None):
-    if style == "warning":
-        style = "primary"
-    kwargs = {
-        "bg_primary": style == "primary",
-        "bg_danger": style == "danger",
-        "bg_success": style == "success",
-    }
-    if emoji_id:
-        kwargs["icon"] = int(emoji_id)
+def init_db():
+    if not DB_ENABLED:
+        logging.warning("DATABASE_URL not set; using local JSON storage.")
+        return
+    conn = get_db_conn()
     try:
-        return KeyboardButtonStyle(**kwargs)
-    except (NameError, TypeError, AttributeError):
-        return None
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS bot_state (
+                id INTEGER PRIMARY KEY,
+                data JSONB
+            );
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS bot_sessions (
+                user_id BIGINT,
+                phone TEXT,
+                session_str TEXT,
+                is_shared BOOLEAN,
+                PRIMARY KEY (user_id, phone, is_shared)
+            );
+        """)
+        conn.commit()
+        cur.close()
+        logging.info("Database tables ensured.")
+    finally:
+        conn.close()
 
 
-def _make_inline_button(btn):
-    text = btn["text"]
-    data = btn.get("callback_data")
-    style = btn.get("style")
-    emoji_id = btn.get("icon_custom_emoji_id")
+def save_session_to_db(user_id, phone, session_str, shared=False):
+    if not DB_ENABLED:
+        return
+    conn = get_db_conn()
     try:
-        return Button.inline(
-            text,
-            data,
-            style=style if style in ("primary", "success", "danger") else (
-                "primary" if style == "warning" else None
-            ),
-            icon=emoji_id,
-        )
-    except (TypeError, AttributeError):
-        pass
-    raw_style = _telegram_style(style, emoji_id)
-    if raw_style is not None:
-        try:
-            return KeyboardButtonCallback(
-                text=text,
-                data=data if isinstance(data, bytes) else str(data).encode("utf-8"),
-                style=raw_style,
-            )
-        except (TypeError, AttributeError):
-            pass
-    return Button.inline(text, data)
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO bot_sessions (user_id, phone, session_str, is_shared)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (user_id, phone, is_shared)
+            DO UPDATE SET session_str = EXCLUDED.session_str;
+        """, (user_id, phone, session_str, shared))
+        conn.commit()
+        cur.close()
+    finally:
+        conn.close()
 
 
-def _make_url_button(btn):
-    text = btn["text"]
-    url = btn["url"]
-    style = btn.get("style")
-    emoji_id = btn.get("icon_custom_emoji_id")
+def delete_session_from_db(user_id, phone):
+    if not DB_ENABLED:
+        return
+    conn = get_db_conn()
     try:
-        return Button.url(
-            text,
-            url,
-            style=style if style in ("primary", "success", "danger") else (
-                "primary" if style == "warning" else None
-            ),
-            icon=emoji_id,
-        )
-    except (TypeError, AttributeError):
-        pass
-    raw_style = _telegram_style(style, emoji_id)
-    if raw_style is not None:
-        try:
-            return KeyboardButtonUrl(text=text, url=url, style=raw_style)
-        except (TypeError, AttributeError):
-            pass
-    return Button.url(text, url)
+        cur = conn.cursor()
+        cur.execute("""
+            DELETE FROM bot_sessions
+            WHERE phone = %s AND (user_id = %s OR is_shared = TRUE);
+        """, (phone, user_id))
+        conn.commit()
+        cur.close()
+    finally:
+        conn.close()
 
 
-def build_inline_keyboard(buttons_data):
-    rows = []
-    for row in buttons_data:
-        rows.append([
-            _make_url_button(btn) if "url" in btn else _make_inline_button(btn)
-            for btn in row
-        ])
-    return rows
+def sync_sessions_from_db():
+    if not DB_ENABLED:
+        return
+    conn = get_db_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT user_id, phone, session_str, is_shared FROM bot_sessions;")
+        rows = cur.fetchall()
+        for user_id, phone, session_str, is_shared in rows:
+            dir_path = SHARED_SESSIONS_DIR if is_shared else SESSIONS_DIR
+            prefix = "" if is_shared else f"{user_id}_"
+            path = os.path.join(dir_path, f"{prefix}{phone}.session")
+            with open(path, "w") as f:
+                f.write(session_str)
+        cur.close()
+        logging.info(f"Synced {len(rows)} sessions from database.")
+    finally:
+        conn.close()
 
 
 def save_data():
-    with open(DATA_FILE, 'w') as f:
-        json.dump({
-            'admins': {str(k): {'expires': v['expires'].isoformat(), 'activated': v['activated'].isoformat()} for k, v in ADMINS.items()},
-            'referrals': {str(k): v for k, v in REFERRALS.items()},
-            'report_history': {str(k): [t.isoformat() for t in v] for k, v in REPORT_HISTORY.items()},
-            'manual_report_dates': {str(k): v.isoformat() for k, v in MANUAL_REPORT_DATES.items()}
-        }, f)
+    data_to_save = {
+        'admins': {str(k): {'expires': v['expires'].isoformat(), 'activated': v['activated'].isoformat()} for k, v in ADMINS.items()},
+        'referrals': {str(k): v for k, v in REFERRALS.items()},
+        'report_history': {str(k): [t.isoformat() for t in v] for k, v in REPORT_HISTORY.items()},
+        'manual_report_dates': {str(k): v.isoformat() for k, v in MANUAL_REPORT_DATES.items()}
+    }
+    if DB_ENABLED:
+        conn = get_db_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                INSERT INTO bot_state (id, data) VALUES (1, %s)
+                ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data;
+            """, (Json(data_to_save),))
+            conn.commit()
+            cur.close()
+        finally:
+            conn.close()
+    else:
+        with open(DATA_FILE, 'w') as f:
+            json.dump(data_to_save, f)
 
 
 def load_data():
     global ADMINS, REFERRALS, REPORT_HISTORY, MANUAL_REPORT_DATES
     try:
-        with open(DATA_FILE, 'r') as f:
-            data = json.load(f)
-            ADMINS = {int(k): {'expires': datetime.fromisoformat(v['expires']), 'activated': datetime.fromisoformat(v['activated'])} for k, v in data.get('admins', {}).items()}
-            REFERRALS = {int(k): v for k, v in data.get('referrals', {}).items()}
-            REPORT_HISTORY = {int(k): [datetime.fromisoformat(t) for t in v] for k, v in data.get('report_history', {}).items()}
-            MANUAL_REPORT_DATES = {int(k): datetime.fromisoformat(v).date() for k, v in data.get('manual_report_dates', {}).items()}
-    except FileNotFoundError:
+        if DB_ENABLED:
+            conn = get_db_conn()
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT data FROM bot_state WHERE id = 1;")
+                row = cur.fetchone()
+                cur.close()
+            finally:
+                conn.close()
+            if not row or not row[0]:
+                ADMINS = {}
+                REFERRALS = {}
+                REPORT_HISTORY = {}
+                MANUAL_REPORT_DATES = {}
+                return
+            data = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+        else:
+            with open(DATA_FILE, 'r') as f:
+                data = json.load(f)
+        ADMINS = {int(k): {'expires': datetime.fromisoformat(v['expires']), 'activated': datetime.fromisoformat(v['activated'])} for k, v in data.get('admins', {}).items()}
+        REFERRALS = {int(k): v for k, v in data.get('referrals', {}).items()}
+        REPORT_HISTORY = {int(k): [datetime.fromisoformat(t) for t in v] for k, v in data.get('report_history', {}).items()}
+        MANUAL_REPORT_DATES = {int(k): datetime.fromisoformat(v).date() for k, v in data.get('manual_report_dates', {}).items()}
+    except (FileNotFoundError, psycopg2.Error, json.JSONDecodeError, ValueError) as e:
+        logging.warning(f"Load data failed or empty: {e}")
         ADMINS = {}
         REFERRALS = {}
         REPORT_HISTORY = {}
@@ -348,6 +376,7 @@ def save_session_string(user_id, phone, session_str, shared=False):
     path = os.path.join(dir_path, f"{prefix}{phone}.session")
     with open(path, "w") as f:
         f.write(session_str)
+    save_session_to_db(user_id, phone, session_str, shared=shared)
     logging.info(f"Session saved for {phone} {'(shared)' if shared else ''}")
 
 
@@ -500,7 +529,10 @@ async def join_channel(client, entity, session_file):
 
 
 async def main():
+    init_db()
     load_data()
+    sync_sessions_from_db()
+
     if os.path.exists(BOT_SESSION + ".session"):
         os.remove(BOT_SESSION + ".session")
     bot = TelegramClient(BOT_SESSION, API_ID, API_HASH)
@@ -639,27 +671,6 @@ async def main():
                 f"Expires: {expires.strftime('%Y-%m-%d %H:%M:%S')} ({status}, {days_left} days left)"
             )
         await event.reply("List of admins:\n" + "\n".join(admin_list))
-
-    @bot.on(events.CallbackQuery(data=b'subscription_time'))
-    async def subscription_time_cb(event):
-        user_id = event.sender_id
-        current_time = datetime.now(pytz.timezone('Asia/Tehran'))
-        if user_id != OWNER_ID and (user_id not in ADMINS or ADMINS[user_id]['expires'] < current_time):
-            await event.answer("Contact @rexxae to subscribe.", alert=True)
-            return
-        if user_id == OWNER_ID:
-            await event.reply("You are the bot owner and do not need a subscription!")
-            return
-        expires = ADMINS[user_id]['expires']
-        activated = ADMINS[user_id].get('activated', expires - timedelta(days=30))
-        days_left = (expires - current_time).days
-        hours_left = int((expires - current_time).total_seconds() / 3600)
-        await event.reply(
-            f"Subscription status:\n"
-            f"Activated: {activated.strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"Expires: {expires.strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"Time remaining: {days_left} days ({hours_left} hours)"
-        )
 
     @bot.on(events.CallbackQuery(data=b'listsharedaccount'))
     async def list_shared_account(event):
@@ -818,6 +829,7 @@ async def main():
                     if file == f"{phone}.session":
                         os.remove(os.path.join(SHARED_SESSIONS_DIR, file))
                         deleted_any = True
+                delete_session_from_db(user_id, phone)
                 if deleted_any:
                     await event.reply(f"Account {phone} deleted successfully.")
                 else:
@@ -1039,1396 +1051,4 @@ async def main():
         data = event.data.decode('utf-8')
         current_time = datetime.now(pytz.timezone('Asia/Tehran'))
         if is_rest_time():
-            await event.reply("Accounts are currently resting. Please try again later.")
-            return
-        if user_id != OWNER_ID and (user_id not in ADMINS or ADMINS[user_id]['expires'] < current_time):
-            await event.answer("Contact @OWNERZONlX to subscribe.", alert=True)
-            return
-        state = USER_STATE.get(user_id, {})
-        if not await process_operation(user_id, 'callback', event, state):
-            return
-        try:
-            if data in ['addaccount', 'addsharedaccount', 'deleteaccount', 'listaccount', 'listsharedaccount', 'report', 'report_post', 'report_profile', 'report_bot', 'report_account', 'manual_report', 'notoreport', 'blackuser', 'reaction', 'startbot', 'subscription_time']:
-                sessions = get_user_sessions(user_id)
-                if data in ['report', 'report_post', 'report_profile', 'report_bot', 'report_account', 'manual_report', 'notoreport', 'blackuser', 'reaction', 'startbot'] and not sessions:
-                    await event.reply("No active accounts found.")
-                    return
-                if data == 'addaccount':
-                    USER_STATE[user_id] = {'step': 'phone'}
-                    await event.reply("Enter phone number (with +):")
-                elif data == 'addsharedaccount':
-                    if user_id != OWNER_ID:
-                        await event.answer("Only the owner can add shared accounts!", alert=True)
-                        return
-                    USER_STATE[user_id] = {'step': 'shared_phone'}
-                    await event.reply("Enter shared account phone number (with +):")
-                elif data == 'deleteaccount':
-                    USER_STATE[user_id] = {'step': 'delete_phone'}
-                    await event.reply("Enter the phone number to delete (with +):")
-                elif data == 'listaccount':
-                    if not sessions:
-                        await event.reply("No active accounts found.")
-                        return
-                    accounts_info = []
-                    for session_file in sessions:
-                        is_shared = session_file in os.listdir(SHARED_SESSIONS_DIR)
-                        phone = session_file.split("_")[1].replace(".session", "") if not is_shared else session_file.replace(".session", "")
-                        status = await check_account_status(session_file, is_shared)
-                        accounts_info.append(f"- {phone} — Status: {status} {'(shared)' if is_shared else ''}")
-                    msg = f"You have {len(sessions)} connected accounts:\n" + "\n".join(accounts_info)
-                    await event.reply(msg)
-                elif data == 'listsharedaccount':
-                    await list_shared_account(event)
-                elif data == 'report':
-                    penalty_msg = await check_report_penalty(user_id, current_time)
-                    if penalty_msg:
-                        await event.reply(penalty_msg)
-                    USER_STATE[user_id] = {'step': 'select_count', 'sessions': sessions, 'type': 'report'}
-                    await event.reply(f"You have {len(sessions)} active accounts.\nHow many accounts to use for reporting? Enter a number:")
-                elif data == 'report_post':
-                    penalty_msg = await check_report_penalty(user_id, current_time)
-                    if penalty_msg:
-                        await event.reply(penalty_msg)
-                    USER_STATE[user_id] = {'step': 'select_count', 'sessions': sessions, 'type': 'report_post'}
-                    await event.reply(f"You have {len(sessions)} active accounts.\nHow many accounts to use for reporting the post? Enter a number:")
-                elif data == 'report_profile':
-                    penalty_msg = await check_report_penalty(user_id, current_time)
-                    if penalty_msg:
-                        await event.reply(penalty_msg)
-                    USER_STATE[user_id] = {'step': 'select_count', 'sessions': sessions, 'type': 'report_profile'}
-                    await event.reply(f"You have {len(sessions)} active accounts.\nHow many accounts to use for reporting the profile? Enter a number:")
-                elif data == 'report_bot':
-                    penalty_msg = await check_report_penalty(user_id, current_time)
-                    if penalty_msg:
-                        await event.reply(penalty_msg)
-                    USER_STATE[user_id] = {'step': 'select_count', 'sessions': sessions, 'type': 'report_bot'}
-                    await event.reply(f"You have {len(sessions)} active accounts.\nHow many accounts to use for reporting the bot? Enter a number:")
-                elif data == 'report_account':
-                    penalty_msg = await check_report_penalty(user_id, current_time)
-                    if penalty_msg:
-                        await event.reply(penalty_msg)
-                    USER_STATE[user_id] = {'step': 'select_count', 'sessions': sessions, 'type': 'report_account'}
-                    await event.reply(f"You have {len(sessions)} active accounts.\nHow many accounts to use for reporting the account? Enter a number:")
-                elif data == 'manual_report':
-                    if not await can_use_manual_report(user_id):
-                        await event.answer("You can use manual report only once per day!", alert=True)
-                        return
-                    USER_STATE[user_id] = {'step': 'manual_report_count', 'sessions': sessions, 'type': 'manual_report'}
-                    await event.reply(f"You have {len(sessions)} active accounts.\nHow many accounts to use for manual report? Enter a number:")
-                elif data == 'notoreport':
-                    USER_STATE[user_id] = {'step': 'select_count', 'sessions': sessions, 'type': 'notoscam'}
-                    await event.reply(f"You have {len(sessions)} active accounts.\nHow many accounts to use for sending to @notoscam? Enter a number:")
-                elif data == 'blackuser':
-                    USER_STATE[user_id] = {'step': 'select_count', 'sessions': sessions, 'type': 'blackuser'}
-                    await event.reply(f"You have {len(sessions)} active accounts.\nHow many accounts to use for blocking? Enter a number:")
-                elif data == 'reaction':
-                    USER_STATE[user_id] = {'step': 'select_count', 'sessions': sessions, 'type': 'reaction'}
-                    await event.reply(f"You have {len(sessions)} active accounts.\nHow many accounts to use for reactions? Enter a number:")
-                elif data == 'startbot':
-                    USER_STATE[user_id] = {'step': 'startbot_target', 'sessions': sessions, 'type': 'startbot'}
-                    await event.reply("Enter the bot username (@username) or link (https://t.me/username):")
-                elif data == 'subscription_time':
-                    await subscription_time_cb(event)
-                return
-            if state.get('step') == 'admin_duration':
-                admin_id = state.get('admin_id')
-                if not admin_id:
-                    await event.reply("An error occurred. Start over.")
-                    USER_STATE.pop(user_id)
-                    return
-                current_time = datetime.now(pytz.timezone('Asia/Tehran'))
-                if data == 'hour':
-                    expires = current_time + timedelta(hours=1)
-                elif data == 'week':
-                    expires = current_time + timedelta(days=7)
-                elif data == '20days':
-                    expires = current_time + timedelta(days=20)
-                elif data == '30days':
-                    expires = current_time + timedelta(days=30)
-                elif data == '3months':
-                    expires = current_time + timedelta(days=90)
-                else:
-                    await event.answer("Invalid option!", alert=True)
-                    return
-                ADMINS[admin_id] = {'expires': expires, 'activated': current_time}
-                save_data()
-                await event.reply(f"Admin with ID {admin_id} added with expiration: {expires.strftime('%Y-%m-%d %H:%M:%S')}.")
-                USER_STATE.pop(user_id)
-                return
-            if state.get('step') == 'reason' and data in report_reasons:
-                state['reason_key'] = data
-                state['step'] = 'count_per_account'
-                await event.edit("Enter the number of reports per account (1-50):")
-                return
-            if state.get('step') == 'select_report_type' and data in report_types:
-                state['report_type'] = data
-                if data == 'manual':
-                    state['step'] = 'custom_reasons'
-                    await event.edit("Enter at least 4 custom report messages, one per line (or /skip for default if not scam):")
-                else:
-                    state['step'] = 'custom_reason'
-                    await event.edit("Enter custom report message (or /skip to use default):")
-                return
-            if state.get('step') == 'manual_reason' and data in report_reasons:
-                state['reason_key'] = data
-                state['step'] = 'manual_text'
-                await event.edit("Enter your custom report message (minimum 4 lines):")
-                return
-            if state.get('step') == 'select_reaction' and (data in reaction_options or data == 'random'):
-                state['reaction'] = data
-                await event.reply(f"Sending {'random ' if data == 'random' else ''}reaction {reaction_options.get(data, ('', 'Random'))[1]}...")
-                await do_reaction(event, state)
-                USER_STATE.pop(user_id, None)
-                return
-            await event.answer("Invalid option!", alert=True)
-        finally:
-            await release_operation()
-
-    async def report_steps_handler(event, state):
-        user_id = event.sender_id
-        step = state.get('step')
-        if step == 'select_count':
-            try:
-                count = int(event.text.strip())
-                sessions = state.get('sessions', [])
-                if count < 1 or count > len(sessions):
-                    await event.reply(f"Number must be between 1 and {len(sessions)}. Try again:")
-                    return
-                state['count'] = count
-                state['step'] = 'target_link'
-                await event.reply("Enter the channel/group username (@username) or link (https://t.me/username):")
-            except ValueError:
-                await event.reply("Enter a valid number:")
-        elif step == 'target_link':
-            target = event.text.strip()
-            if not (target.startswith("https://t.me/") or target.startswith("t.me/") or target.startswith("@")):
-                await event.reply("Enter a valid username (@username) or link (https://t.me/username):")
-                return
-            state['target'] = target
-            buttons = []
-            row = []
-            for k in ['1', '2']:
-                row.append(create_colored_inline_button(report_reasons[k][0], bytes(k, 'utf-8'), 'primary', PREMIUM_EMOJIS['report']))
-            buttons.append(row)
-            buttons.append([create_colored_inline_button(report_reasons['3'][0], b'3', 'danger', PREMIUM_EMOJIS['warning'])])
-            row = []
-            for k in ['4', '5']:
-                row.append(create_colored_inline_button(report_reasons[k][0], bytes(k, 'utf-8'), 'danger', PREMIUM_EMOJIS['report']))
-            buttons.append(row)
-            buttons.append([create_colored_inline_button(report_reasons['6'][0], b'6', 'primary', PREMIUM_EMOJIS['info'])])
-            row = []
-            for k in ['7', '8']:
-                row.append(create_colored_inline_button(report_reasons[k][0], bytes(k, 'utf-8'), 'warning', PREMIUM_EMOJIS['warning']))
-            buttons.append(row)
-            buttons.append([create_colored_inline_button(report_reasons['9'][0], b'9', 'danger', PREMIUM_EMOJIS['warning'])])
-            keyboard_rows = build_inline_keyboard(buttons)
-            state['step'] = 'reason'
-            await event.reply("Select report reason:", buttons=keyboard_rows)
-        elif step == 'count_per_account':
-            try:
-                count_per_account = int(event.text.strip())
-                if count_per_account < 1 or count_per_account > 50:
-                    await event.reply("Number of reports per account must be between 1 and 50. Try again:")
-                    return
-                state['count_per_account'] = count_per_account
-                buttons = [
-                    [
-                        create_colored_inline_button(report_types['api']['name'], b'api', 'primary', PREMIUM_EMOJIS['rocket']),
-                        create_colored_inline_button(report_types['request']['name'], b'request', 'warning', PREMIUM_EMOJIS['lock'])
-                    ],
-                    [create_colored_inline_button(report_types['manual']['name'], b'manual', 'success', PREMIUM_EMOJIS['manual'])],
-                ]
-                keyboard_rows = build_inline_keyboard(buttons)
-                state['step'] = 'select_report_type'
-                await event.reply("ریپورتی که می‌خوای بزنی چطوری باشه؟\n"
-                                  f"API: {report_types['api']['desc']}\n"
-                                  f"Request: {report_types['request']['desc']}\n"
-                                  f"Manual: {report_types['manual']['desc']}", buttons=keyboard_rows)
-            except ValueError:
-                await event.reply("Enter a valid number between 1 and 50:")
-        elif step == 'custom_reason':
-            custom = event.text.strip()
-            if custom == '/skip':
-                if state['reason_key'] == '9':
-                    custom = random.choice(scam_messages)
-                else:
-                    custom = report_reasons[state['reason_key']][2]
-            state['custom_reason'] = custom
-            estimated_time = estimate_completion_time(state['count'], state['count_per_account'])
-            await event.reply(f"Reporting started... Estimated completion time: {estimated_time} (Tehran time).")
-            await do_report(event, state)
-            USER_STATE.pop(user_id, None)
-        elif step == 'custom_reasons':
-            customs = [msg.strip() for msg in event.text.strip().split('\n') if msg.strip()]
-            if len(customs) < 4:
-                await event.reply("You must enter at least 4 messages, one per line (or /skip for default if not scam). Try again:")
-                return
-            if event.text.strip() == '/skip':
-                if state['reason_key'] == '9':
-                    customs = scam_messages
-                else:
-                    customs = [report_reasons[state['reason_key']][2]] * 4
-            state['custom_reasons'] = customs
-            estimated_time = estimate_completion_time(state['count'], state['count_per_account'])
-            await event.reply(f"Reporting started... Estimated completion time: {estimated_time} (Tehran time).")
-            await do_report(event, state)
-            USER_STATE.pop(user_id, None)
-
-    async def report_post_steps_handler(event, state):
-        user_id = event.sender_id
-        step = state.get('step')
-        if step == 'select_count':
-            try:
-                count = int(event.text.strip())
-                sessions = state.get('sessions', [])
-                if count < 1 or count > len(sessions):
-                    await event.reply(f"Number must be between 1 and {len(sessions)}. Try again:")
-                    return
-                state['count'] = count
-                state['step'] = 'report_post_link'
-                await event.reply("Enter 1 to 6 post links (e.g., https://t.me/channel_name/123), one per line:")
-            except ValueError:
-                await event.reply("Enter a valid number:")
-        elif step == 'count_per_account':
-            try:
-                count_per_account = int(event.text.strip())
-                if count_per_account < 1 or count_per_account > 50:
-                    await event.reply("Number of reports per account must be between 1 and 50. Try again:")
-                    return
-                state['count_per_account'] = count_per_account
-                buttons = [
-                    [
-                        create_colored_inline_button(report_types['api']['name'], b'api', 'primary', PREMIUM_EMOJIS['rocket']),
-                        create_colored_inline_button(report_types['request']['name'], b'request', 'warning', PREMIUM_EMOJIS['lock'])
-                    ],
-                    [create_colored_inline_button(report_types['manual']['name'], b'manual', 'success', PREMIUM_EMOJIS['manual'])],
-                ]
-                keyboard_rows = build_inline_keyboard(buttons)
-                state['step'] = 'select_report_type'
-                await event.reply("ریپورتی که می‌خوای بزنی چطوری باشه؟\n"
-                                  f"API: {report_types['api']['desc']}\n"
-                                  f"Request: {report_types['request']['desc']}\n"
-                                  f"Manual: {report_types['manual']['desc']}", buttons=keyboard_rows)
-            except ValueError:
-                await event.reply("Enter a valid number between 1 and 50:")
-        elif step == 'custom_reason':
-            custom = event.text.strip()
-            if custom == '/skip':
-                if state['reason_key'] == '9':
-                    custom = random.choice(scam_messages)
-                else:
-                    custom = report_reasons[state['reason_key']][2]
-            state['custom_reason'] = custom
-            estimated_time = estimate_completion_time(state['count'], state['count_per_account'] * len(state['post_links']))
-            await event.reply(f"Reporting posts started... Estimated completion time: {estimated_time} (Tehran time).")
-            await do_report_post(event, state)
-            USER_STATE.pop(user_id, None)
-        elif step == 'custom_reasons':
-            customs = [msg.strip() for msg in event.text.strip().split('\n') if msg.strip()]
-            if len(customs) < 4:
-                await event.reply("You must enter at least 4 messages, one per line (or /skip for default if not scam). Try again:")
-                return
-            if event.text.strip() == '/skip':
-                if state['reason_key'] == '9':
-                    customs = scam_messages
-                else:
-                    customs = [report_reasons[state['reason_key']][2]] * 4
-            state['custom_reasons'] = customs
-            estimated_time = estimate_completion_time(state['count'], state['count_per_account'] * len(state['post_links']))
-            await event.reply(f"Reporting posts started... Estimated completion time: {estimated_time} (Tehran time).")
-            await do_report_post(event, state)
-            USER_STATE.pop(user_id, None)
-
-    async def report_profile_steps_handler(event, state):
-        user_id = event.sender_id
-        step = state.get('step')
-        if step == 'select_count':
-            try:
-                count = int(event.text.strip())
-                sessions = state.get('sessions', [])
-                if count < 1 or count > len(sessions):
-                    await event.reply(f"Number must be between 1 and {len(sessions)}. Try again:")
-                    return
-                state['count'] = count
-                state['step'] = 'report_profile_username'
-                await event.reply("Enter the target username (with @):")
-            except ValueError:
-                await event.reply("Enter a valid number:")
-        elif step == 'count_per_account':
-            try:
-                count_per_account = int(event.text.strip())
-                if count_per_account < 1 or count_per_account > 50:
-                    await event.reply("Number of reports per account must be between 1 and 50. Try again:")
-                    return
-                state['count_per_account'] = count_per_account
-                buttons = [
-                    [
-                        create_colored_inline_button(report_types['api']['name'], b'api', 'primary', PREMIUM_EMOJIS['rocket']),
-                        create_colored_inline_button(report_types['request']['name'], b'request', 'warning', PREMIUM_EMOJIS['lock'])
-                    ],
-                    [create_colored_inline_button(report_types['manual']['name'], b'manual', 'success', PREMIUM_EMOJIS['manual'])],
-                ]
-                keyboard_rows = build_inline_keyboard(buttons)
-                state['step'] = 'select_report_type'
-                await event.reply("ریپورتی که می‌خوای بزنی چطوری باشه؟\n"
-                                  f"API: {report_types['api']['desc']}\n"
-                                  f"Request: {report_types['request']['desc']}\n"
-                                  f"Manual: {report_types['manual']['desc']}", buttons=keyboard_rows)
-            except ValueError:
-                await event.reply("Enter a valid number between 1 and 50:")
-        elif step == 'custom_reason':
-            custom = event.text.strip()
-            if custom == '/skip':
-                if state['reason_key'] == '9':
-                    custom = random.choice(scam_messages)
-                else:
-                    custom = report_reasons[state['reason_key']][2]
-            state['custom_reason'] = custom
-            estimated_time = estimate_completion_time(state['count'], state['count_per_account'])
-            await event.reply(f"Reporting profile started... Estimated completion time: {estimated_time} (Tehran time).")
-            await do_report_profile(event, state)
-            USER_STATE.pop(user_id, None)
-        elif step == 'custom_reasons':
-            customs = [msg.strip() for msg in event.text.strip().split('\n') if msg.strip()]
-            if len(customs) < 4:
-                await event.reply("You must enter at least 4 messages, one per line (or /skip for default if not scam). Try again:")
-                return
-            if event.text.strip() == '/skip':
-                if state['reason_key'] == '9':
-                    customs = scam_messages
-                else:
-                    customs = [report_reasons[state['reason_key']][2]] * 4
-            state['custom_reasons'] = customs
-            estimated_time = estimate_completion_time(state['count'], state['count_per_account'])
-            await event.reply(f"Reporting profile started... Estimated completion time: {estimated_time} (Tehran time).")
-            await do_report_profile(event, state)
-            USER_STATE.pop(user_id, None)
-
-    async def report_bot_steps_handler(event, state):
-        user_id = event.sender_id
-        step = state.get('step')
-        if step == 'select_count':
-            try:
-                count = int(event.text.strip())
-                sessions = state.get('sessions', [])
-                if count < 1 or count > len(sessions):
-                    await event.reply(f"Number must be between 1 and {len(sessions)}. Try again:")
-                    return
-                state['count'] = count
-                state['step'] = 'report_bot_target'
-                await event.reply("Enter the bot username (@username) or link (https://t.me/username):")
-            except ValueError:
-                await event.reply("Enter a valid number:")
-        elif step == 'count_per_account':
-            try:
-                count_per_account = int(event.text.strip())
-                if count_per_account < 1 or count_per_account > 50:
-                    await event.reply("Number of reports per account must be between 1 and 50. Try again:")
-                    return
-                state['count_per_account'] = count_per_account
-                buttons = [
-                    [
-                        create_colored_inline_button(report_types['api']['name'], b'api', 'primary', PREMIUM_EMOJIS['rocket']),
-                        create_colored_inline_button(report_types['request']['name'], b'request', 'warning', PREMIUM_EMOJIS['lock'])
-                    ],
-                    [create_colored_inline_button(report_types['manual']['name'], b'manual', 'success', PREMIUM_EMOJIS['manual'])],
-                ]
-                keyboard_rows = build_inline_keyboard(buttons)
-                state['step'] = 'select_report_type'
-                await event.reply("ریپورتی که می‌خوای بزنی چطوری باشه؟\n"
-                                  f"API: {report_types['api']['desc']}\n"
-                                  f"Request: {report_types['request']['desc']}\n"
-                                  f"Manual: {report_types['manual']['desc']}", buttons=keyboard_rows)
-            except ValueError:
-                await event.reply("Enter a valid number between 1 and 50:")
-        elif step == 'custom_reason':
-            custom = event.text.strip()
-            if custom == '/skip':
-                if state['reason_key'] == '9':
-                    custom = random.choice(scam_messages)
-                else:
-                    custom = report_reasons[state['reason_key']][2]
-            state['custom_reason'] = custom
-            estimated_time = estimate_completion_time(state['count'], state['count_per_account'])
-            await event.reply(f"Reporting bot started... Estimated completion time: {estimated_time} (Tehran time).")
-            await do_report_bot(event, state)
-            USER_STATE.pop(user_id, None)
-        elif step == 'custom_reasons':
-            customs = [msg.strip() for msg in event.text.strip().split('\n') if msg.strip()]
-            if len(customs) < 4:
-                await event.reply("You must enter at least 4 messages, one per line (or /skip for default if not scam). Try again:")
-                return
-            if event.text.strip() == '/skip':
-                if state['reason_key'] == '9':
-                    customs = scam_messages
-                else:
-                    customs = [report_reasons[state['reason_key']][2]] * 4
-            state['custom_reasons'] = customs
-            estimated_time = estimate_completion_time(state['count'], state['count_per_account'])
-            await event.reply(f"Reporting bot started... Estimated completion time: {estimated_time} (Tehran time).")
-            await do_report_bot(event, state)
-            USER_STATE.pop(user_id, None)
-
-    async def report_account_steps_handler(event, state):
-        user_id = event.sender_id
-        step = state.get('step')
-        if step == 'select_count':
-            try:
-                count = int(event.text.strip())
-                sessions = state.get('sessions', [])
-                if count < 1 or count > len(sessions):
-                    await event.reply(f"Number must be between 1 and {len(sessions)}. Try again:")
-                    return
-                state['count'] = count
-                state['step'] = 'report_account_target'
-                await event.reply("Enter the target username (with @):")
-            except ValueError:
-                await event.reply("Enter a valid number:")
-        elif step == 'count_per_account':
-            try:
-                count_per_account = int(event.text.strip())
-                if count_per_account < 1 or count_per_account > 50:
-                    await event.reply("Number of reports per account must be between 1 and 50. Try again:")
-                    return
-                state['count_per_account'] = count_per_account
-                buttons = [
-                    [
-                        create_colored_inline_button(report_types['api']['name'], b'api', 'primary', PREMIUM_EMOJIS['rocket']),
-                        create_colored_inline_button(report_types['request']['name'], b'request', 'warning', PREMIUM_EMOJIS['lock'])
-                    ],
-                    [create_colored_inline_button(report_types['manual']['name'], b'manual', 'success', PREMIUM_EMOJIS['manual'])],
-                ]
-                keyboard_rows = build_inline_keyboard(buttons)
-                state['step'] = 'select_report_type'
-                await event.reply("ریپورتی که می‌خوای بزنی چطوری باشه؟\n"
-                                  f"API: {report_types['api']['desc']}\n"
-                                  f"Request: {report_types['request']['desc']}\n"
-                                  f"Manual: {report_types['manual']['desc']}", buttons=keyboard_rows)
-            except ValueError:
-                await event.reply("Enter a valid number between 1 and 50:")
-        elif step == 'custom_reason':
-            custom = event.text.strip()
-            if custom == '/skip':
-                if state['reason_key'] == '9':
-                    custom = random.choice(scam_messages)
-                else:
-                    custom = report_reasons[state['reason_key']][2]
-            state['custom_reason'] = custom
-            estimated_time = estimate_completion_time(state['count'], state['count_per_account'])
-            await event.reply(f"Reporting account started... Estimated completion time: {estimated_time} (Tehran time).")
-            await do_report_account(event, state)
-            USER_STATE.pop(user_id, None)
-        elif step == 'custom_reasons':
-            customs = [msg.strip() for msg in event.text.strip().split('\n') if msg.strip()]
-            if len(customs) < 4:
-                await event.reply("You must enter at least 4 messages, one per line (or /skip for default if not scam). Try again:")
-                return
-            if event.text.strip() == '/skip':
-                if state['reason_key'] == '9':
-                    customs = scam_messages
-                else:
-                    customs = [report_reasons[state['reason_key']][2]] * 4
-            state['custom_reasons'] = customs
-            estimated_time = estimate_completion_time(state['count'], state['count_per_account'])
-            await event.reply(f"Reporting account started... Estimated completion time: {estimated_time} (Tehran time).")
-            await do_report_account(event, state)
-            USER_STATE.pop(user_id, None)
-
-    async def manual_report_steps_handler(event, state):
-        user_id = event.sender_id
-        step = state.get('step')
-        if step == 'manual_report_count':
-            try:
-                count = int(event.text.strip())
-                sessions = state.get('sessions', [])
-                if count < 1 or count > len(sessions):
-                    await event.reply(f"Number must be between 1 and {len(sessions)}. Try again:")
-                    return
-                if not await can_use_manual_report(user_id):
-                    await event.reply("You can use manual report only once per day. Try tomorrow.")
-                    USER_STATE.pop(user_id, None)
-                    return
-                state['count'] = count
-                state['step'] = 'manual_report_target'
-                await event.reply("Enter the target username (with @):")
-            except ValueError:
-                await event.reply("Enter a valid number:")
-        elif step == 'manual_report_target':
-            target = event.text.strip()
-            if not target.startswith("@"):
-                await event.reply("Enter a valid username starting with @.")
-                return
-            state['target'] = target
-            buttons = []
-            row = []
-            for k in ['1', '2']:
-                row.append(create_colored_inline_button(report_reasons[k][0], bytes(k, 'utf-8'), 'primary', PREMIUM_EMOJIS['report']))
-            buttons.append(row)
-            buttons.append([create_colored_inline_button(report_reasons['3'][0], b'3', 'danger', PREMIUM_EMOJIS['warning'])])
-            row = []
-            for k in ['4', '5']:
-                row.append(create_colored_inline_button(report_reasons[k][0], bytes(k, 'utf-8'), 'danger', PREMIUM_EMOJIS['report']))
-            buttons.append(row)
-            buttons.append([create_colored_inline_button(report_reasons['6'][0], b'6', 'primary', PREMIUM_EMOJIS['info'])])
-            row = []
-            for k in ['7', '8']:
-                row.append(create_colored_inline_button(report_reasons[k][0], bytes(k, 'utf-8'), 'warning', PREMIUM_EMOJIS['warning']))
-            buttons.append(row)
-            buttons.append([create_colored_inline_button(report_reasons['9'][0], b'9', 'danger', PREMIUM_EMOJIS['warning'])])
-            keyboard_rows = build_inline_keyboard(buttons)
-            state['step'] = 'manual_reason'
-            await event.reply("Select report reason:", buttons=keyboard_rows)
-        elif step == 'manual_text':
-            text = event.text
-            if text.count('\n') < 3:
-                await event.reply("Message must be at least 4 lines. Try again:")
-                return
-            state['custom_text'] = text
-            estimated_time = estimate_completion_time(state['count'], 1, delay=120)
-            await event.reply(f"Manual report started... Estimated completion time: {estimated_time} (Tehran time).")
-            await do_manual_report(event, state)
-            USER_STATE.pop(user_id, None)
-
-    async def do_report(event, state):
-        user_id = event.sender_id
-        target = state['target']
-        reason_key = state['reason_key']
-        reason = report_reasons[reason_key][1]
-        count_per_account = state['count_per_account']
-        sessions = state['sessions'][:state['count']]
-        report_type = state.get('report_type', 'api')
-        custom_msgs = state.get('custom_reasons', [state.get('custom_reason', report_reasons[reason_key][2])])
-        success = 0
-        fail = 0
-        error_messages = []
-        target_id = None
-        for session_file in sessions:
-            is_shared = session_file in os.listdir(SHARED_SESSIONS_DIR)
-            path = os.path.join(SHARED_SESSIONS_DIR if is_shared else SESSIONS_DIR, session_file)
-            client = None
-            try:
-                with open(path, 'r') as f:
-                    session_str = f.read()
-                client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-                await client.start()
-                try:
-                    if target.startswith("@"):
-                        entity = await client.get_entity(target)
-                    else:
-                        entity = await client.get_entity(target.replace("https://t.me/", "").replace("t.me/", ""))
-                    target_id = entity.id
-                    if not await join_channel(client, entity, session_file):
-                        fail += 1
-                        error_messages.append(f"{session_file}: Could not join channel/group")
-                        continue
-                    for _ in range(count_per_account):
-                        custom_msg = random.choice(custom_msgs)
-                        if reason_key == '9' and report_type != 'manual':
-                            custom_msg = random.choice(scam_messages)
-                        try:
-                            await client(ReportPeerRequest(peer=entity, reason=reason, message=custom_msg))
-                            success += 1
-                            if report_type == 'api':
-                                await asyncio.sleep(6)
-                            elif report_type == 'request':
-                                await asyncio.sleep(random.randint(9, 10))
-                                await client.get_entity(entity)
-                            elif report_type == 'manual':
-                                await asyncio.sleep(random.randint(3, 9))
-                        except errors.FloodWaitError as e:
-                            fail += 1
-                            error_messages.append(f"{session_file}: Flood wait ({e.seconds} seconds)")
-                            logging.error(f"Flood wait error reporting {target} for {session_file}: {e.seconds} seconds")
-                            break
-                        except Exception as e:
-                            fail += 1
-                            error_messages.append(f"{session_file}: Error reporting - {str(e)}")
-                            logging.error(f"Error reporting {target} for {session_file}: {str(e)}")
-                            break
-                except Exception as e:
-                    fail += 1
-                    error_messages.append(f"{session_file}: Error getting entity - {str(e)}")
-                    logging.error(f"Error getting entity {target} for {session_file}: {str(e)}")
-                finally:
-                    if client:
-                        await client.disconnect()
-            except Exception as e:
-                fail += 1
-                error_messages.append(f"{session_file}: Error reading session - {str(e)}")
-                logging.error(f"Error reading session {session_file}: {str(e)}")
-            finally:
-                if client:
-                    await client.disconnect()
-        msg = (
-            f"Report channel/group operation completed\n"
-            f"Target: {target} (ID: {target_id if target_id else 'Unknown'})\n"
-            f"Reason: {report_reasons[reason_key][0]}\n"
-            f"Type: {report_types[report_type]['name']}\n"
-            f"Accounts used: {len(sessions)}\n"
-            f"Reports per account: {count_per_account}\n"
-            f"Successful: {success}\n"
-            f"Failed: {fail}"
-        )
-        if error_messages:
-            msg += "\n\nErrors:\n" + "\n".join(f"- {err}" for err in error_messages)
-        await event.reply(msg)
-        await send_to_report_group(bot, "Report channel/group", target, target_id, msg)
-
-    async def do_report_post(event, state):
-        user_id = event.sender_id
-        post_links = state['post_links']
-        reason_key = state['reason_key']
-        reason = report_reasons[reason_key][1]
-        count_per_account = state['count_per_account']
-        sessions = state['sessions'][:state['count']]
-        report_type = state.get('report_type', 'api')
-        custom_msgs = state.get('custom_reasons', [state.get('custom_reason', report_reasons[reason_key][2])])
-        success = 0
-        fail = 0
-        error_messages = []
-        channel_ids = set()
-        for post_link in post_links:
-            try:
-                parts = post_link.replace("https://t.me/", "").replace("t.me/", "").split("/")
-                if len(parts) < 2:
-                    raise ValueError("Invalid post link")
-                channel = parts[0]
-                try:
-                    msg_id = int(parts[1])
-                except ValueError:
-                    raise ValueError("Post ID must be a number")
-                for session_file in sessions:
-                    is_shared = session_file in os.listdir(SHARED_SESSIONS_DIR)
-                    path = os.path.join(SHARED_SESSIONS_DIR if is_shared else SESSIONS_DIR, session_file)
-                    client = None
-                    try:
-                        with open(path, 'r') as f:
-                            session_str = f.read()
-                        client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-                        await client.start()
-                        try:
-                            entity = await client.get_entity("@" + channel if not channel.startswith("@") else channel)
-                            channel_ids.add(entity.id)
-                            if not await join_channel(client, entity, session_file):
-                                error_messages.append(f"{session_file}: Could not join channel for post {post_link}")
-                                fail += 1
-                                continue
-                            message = await client.get_messages(entity, ids=msg_id)
-                            if message is None:
-                                error_messages.append(f"{session_file}: Post not found or inaccessible for {post_link}")
-                                logging.error(f"Post not found or inaccessible {post_link} for {session_file}")
-                                fail += 1
-                                continue
-                            for _ in range(count_per_account):
-                                custom_msg = random.choice(custom_msgs)
-                                if reason_key == '9' and report_type != 'manual':
-                                    custom_msg = random.choice(scam_messages)
-                                try:
-                                    await client(ReportPeerRequest(peer=entity, reason=reason, message=custom_msg))
-                                    success += 1
-                                    if report_type == 'api':
-                                        await asyncio.sleep(6)
-                                    elif report_type == 'request':
-                                        await asyncio.sleep(random.randint(9, 10))
-                                        await client.get_entity(entity)
-                                    elif report_type == 'manual':
-                                        await asyncio.sleep(random.randint(3, 9))
-                                except errors.FloodWaitError as e:
-                                    error_messages.append(f"{session_file}: Flood wait ({e.seconds} seconds) for post {post_link}")
-                                    logging.error(f"Flood wait error reporting post {post_link} for {session_file}: {e.seconds} seconds")
-                                    fail += 1
-                                    break
-                                except Exception as e:
-                                    error_messages.append(f"{session_file}: Error sending report for post {post_link} - {str(e)}")
-                                    logging.error(f"Error reporting post {post_link} for {session_file}: {str(e)}")
-                                    fail += 1
-                                    break
-                        except Exception as e:
-                            error_messages.append(f"{session_file}: Error getting channel for post {post_link} - {str(e)}")
-                            logging.error(f"Error getting channel for post {post_link} for {session_file}: {str(e)}")
-                            fail += 1
-                        finally:
-                            if client:
-                                await client.disconnect()
-                    except Exception as e:
-                        error_messages.append(f"{session_file}: Error reading session for post {post_link} - {str(e)}")
-                        logging.error(f"Error reading session {session_file} for post {post_link}: {str(e)}")
-                        fail += 1
-                    finally:
-                        if client:
-                            await client.disconnect()
-            except Exception as e:
-                error_messages.append(f"Invalid post link {post_link}: {str(e)}")
-                logging.error(f"Invalid post link {post_link}: {str(e)}")
-                fail += 1
-        channel_id_str = ", ".join(str(cid) for cid in channel_ids) if channel_ids else "Unknown"
-        user_msg = (
-            f"Post report operation completed\n"
-            f"Posts processed: {len(post_links)}\n"
-            f"Reason: {report_reasons[reason_key][0]}\n"
-            f"Type: {report_types[report_type]['name']}\n"
-            f"Accounts used: {len(sessions)}\n"
-            f"Reports per account per post: {count_per_account}\n"
-            f"Successful: {success}\n"
-            f"Failed: {fail}"
-        )
-        group_msg = (
-            f"Post report operation completed\n"
-            f"Posts processed: {len(post_links)}\n"
-            f"Channel IDs: {channel_id_str}\n"
-            f"Reason: {report_reasons[reason_key][0]}\n"
-            f"Type: {report_types[report_type]['name']}\n"
-            f"Accounts used: {len(sessions)}\n"
-            f"Reports per account per post: {count_per_account}\n"
-            f"Successful: {success}\n"
-            f"Failed: {fail}"
-        )
-        if error_messages:
-            user_msg += "\n\nErrors:\n" + "\n".join(f"- {err}" for err in error_messages)
-            group_msg += "\n\nErrors:\n" + "\n".join(f"- {err}" for err in error_messages)
-        await event.reply(user_msg)
-        await send_to_report_group(bot, "Report post", post_links, channel_id_str, group_msg)
-
-    async def do_report_profile(event, state):
-        user_id = event.sender_id
-        username = state['username']
-        reason_key = state['reason_key']
-        reason = report_reasons[reason_key][1]
-        count_per_account = state['count_per_account']
-        sessions = state['sessions'][:state['count']]
-        report_type = state.get('report_type', 'api')
-        custom_msgs = state.get('custom_reasons', [state.get('custom_reason', report_reasons[reason_key][2])])
-        success = 0
-        fail = 0
-        error_messages = []
-        target_id = None
-        for session_file in sessions:
-            is_shared = session_file in os.listdir(SHARED_SESSIONS_DIR)
-            path = os.path.join(SHARED_SESSIONS_DIR if is_shared else SESSIONS_DIR, session_file)
-            client = None
-            try:
-                with open(path, 'r') as f:
-                    session_str = f.read()
-                client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-                await client.start()
-                try:
-                    entity = await client.get_entity(username)
-                    target_id = entity.id
-                    for _ in range(count_per_account):
-                        custom_msg = random.choice(custom_msgs)
-                        if reason_key == '9' and report_type != 'manual':
-                            custom_msg = random.choice(scam_messages)
-                        try:
-                            await client(ReportPeerRequest(peer=entity, reason=reason, message=custom_msg))
-                            success += 1
-                            if report_type == 'api':
-                                await asyncio.sleep(6)
-                            elif report_type == 'request':
-                                await asyncio.sleep(random.randint(9, 10))
-                                await client.get_entity(entity)
-                            elif report_type == 'manual':
-                                await asyncio.sleep(random.randint(3, 9))
-                        except errors.FloodWaitError as e:
-                            fail += 1
-                            error_messages.append(f"{session_file}: Flood wait ({e.seconds} seconds)")
-                            logging.error(f"Flood wait error reporting profile {username} for {session_file}: {e.seconds} seconds")
-                            break
-                        except Exception as e:
-                            fail += 1
-                            error_messages.append(f"{session_file}: Error reporting profile - {str(e)}")
-                            logging.error(f"Error reporting profile {username} for {session_file}: {str(e)}")
-                            break
-                except Exception as e:
-                    fail += 1
-                    error_messages.append(f"{session_file}: Error getting entity - {str(e)}")
-                    logging.error(f"Error getting entity {username} for {session_file}: {str(e)}")
-                finally:
-                    if client:
-                        await client.disconnect()
-            except Exception as e:
-                fail += 1
-                error_messages.append(f"{session_file}: Error reading session - {str(e)}")
-                logging.error(f"Error reading session {session_file}: {str(e)}")
-            finally:
-                if client:
-                    await client.disconnect()
-        msg = (
-            f"Profile report operation completed\n"
-            f"Target: {username} (ID: {target_id if target_id else 'Unknown'})\n"
-            f"Reason: {report_reasons[reason_key][0]}\n"
-            f"Type: {report_types[report_type]['name']}\n"
-            f"Accounts used: {len(sessions)}\n"
-            f"Reports per account: {count_per_account}\n"
-            f"Successful: {success}\n"
-            f"Failed: {fail}"
-        )
-        if error_messages:
-            msg += "\n\nErrors:\n" + "\n".join(f"- {err}" for err in error_messages)
-        await event.reply(msg)
-        await send_to_report_group(bot, "Report profile", username, target_id, msg)
-
-    async def do_report_bot(event, state):
-        user_id = event.sender_id
-        target = state['target']
-        reason_key = state['reason_key']
-        reason = report_reasons[reason_key][1]
-        count_per_account = state['count_per_account']
-        sessions = state['sessions'][:state['count']]
-        report_type = state.get('report_type', 'api')
-        custom_msgs = state.get('custom_reasons', [state.get('custom_reason', report_reasons[reason_key][2])])
-        success = 0
-        fail = 0
-        error_messages = []
-        target_id = None
-        for session_file in sessions:
-            is_shared = session_file in os.listdir(SHARED_SESSIONS_DIR)
-            path = os.path.join(SHARED_SESSIONS_DIR if is_shared else SESSIONS_DIR, session_file)
-            client = None
-            try:
-                with open(path, 'r') as f:
-                    session_str = f.read()
-                client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-                await client.start()
-                try:
-                    if target.startswith("@"):
-                        entity = await client.get_entity(target)
-                    else:
-                        entity = await client.get_entity(target.replace("https://t.me/", "").replace("t.me/", ""))
-                    target_id = entity.id
-                    for _ in range(count_per_account):
-                        custom_msg = random.choice(custom_msgs)
-                        if reason_key == '9' and report_type != 'manual':
-                            custom_msg = random.choice(scam_messages)
-                        try:
-                            await client(ReportPeerRequest(peer=entity, reason=reason, message=custom_msg))
-                            success += 1
-                            if report_type == 'api':
-                                await asyncio.sleep(6)
-                            elif report_type == 'request':
-                                await asyncio.sleep(random.randint(9, 10))
-                                await client.get_entity(entity)
-                            elif report_type == 'manual':
-                                await asyncio.sleep(random.randint(3, 9))
-                        except errors.FloodWaitError as e:
-                            fail += 1
-                            error_messages.append(f"{session_file}: Flood wait ({e.seconds} seconds)")
-                            logging.error(f"Flood wait error reporting bot {target} for {session_file}: {e.seconds} seconds")
-                            break
-                        except Exception as e:
-                            fail += 1
-                            error_messages.append(f"{session_file}: Error reporting bot - {str(e)}")
-                            logging.error(f"Error reporting bot {target} for {session_file}: {str(e)}")
-                            break
-                except Exception as e:
-                    fail += 1
-                    error_messages.append(f"{session_file}: Error getting entity - {str(e)}")
-                    logging.error(f"Error getting entity {target} for {session_file}: {str(e)}")
-                finally:
-                    if client:
-                        await client.disconnect()
-            except Exception as e:
-                fail += 1
-                error_messages.append(f"{session_file}: Error reading session - {str(e)}")
-                logging.error(f"Error reading session {session_file}: {str(e)}")
-            finally:
-                if client:
-                    await client.disconnect()
-        msg = (
-            f"Bot report operation completed\n"
-            f"Target: {target} (ID: {target_id if target_id else 'Unknown'})\n"
-            f"Reason: {report_reasons[reason_key][0]}\n"
-            f"Type: {report_types[report_type]['name']}\n"
-            f"Accounts used: {len(sessions)}\n"
-            f"Reports per account: {count_per_account}\n"
-            f"Successful: {success}\n"
-            f"Failed: {fail}"
-        )
-        if error_messages:
-            msg += "\n\nErrors:\n" + "\n".join(f"- {err}" for err in error_messages)
-        await event.reply(msg)
-        await send_to_report_group(bot, "Report bot", target, target_id, msg)
-
-    async def do_report_account(event, state):
-        user_id = event.sender_id
-        target = state['target']
-        reason_key = state['reason_key']
-        reason = report_reasons[reason_key][1]
-        count_per_account = state['count_per_account']
-        sessions = state['sessions'][:state['count']]
-        report_type = state.get('report_type', 'api')
-        custom_msgs = state.get('custom_reasons', [state.get('custom_reason', report_reasons[reason_key][2])])
-        success = 0
-        fail = 0
-        error_messages = []
-        target_id = None
-        for session_file in sessions:
-            is_shared = session_file in os.listdir(SHARED_SESSIONS_DIR)
-            path = os.path.join(SHARED_SESSIONS_DIR if is_shared else SESSIONS_DIR, session_file)
-            client = None
-            try:
-                with open(path, 'r') as f:
-                    session_str = f.read()
-                client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-                await client.start()
-                try:
-                    entity = await client.get_entity(target)
-                    target_id = entity.id
-                    for _ in range(count_per_account):
-                        custom_msg = random.choice(custom_msgs)
-                        if reason_key == '9' and report_type != 'manual':
-                            custom_msg = random.choice(scam_messages)
-                        try:
-                            await client(ReportPeerRequest(peer=entity, reason=reason, message=custom_msg))
-                            success += 1
-                            if report_type == 'api':
-                                await asyncio.sleep(6)
-                            elif report_type == 'request':
-                                await asyncio.sleep(random.randint(9, 10))
-                                await client.get_entity(entity)
-                            elif report_type == 'manual':
-                                await asyncio.sleep(random.randint(3, 9))
-                        except errors.FloodWaitError as e:
-                            fail += 1
-                            error_messages.append(f"{session_file}: Flood wait ({e.seconds} seconds)")
-                            logging.error(f"Flood wait error reporting account {target} for {session_file}: {e.seconds} seconds")
-                            break
-                        except Exception as e:
-                            fail += 1
-                            error_messages.append(f"{session_file}: Error reporting account - {str(e)}")
-                            logging.error(f"Error reporting account {target} for {session_file}: {str(e)}")
-                            break
-                except errors.PeerIdInvalidError:
-                    fail += 1
-                    error_messages.append(f"{session_file}: Invalid user ID for {target}")
-                    logging.error(f"Invalid user ID {target} for {session_file}")
-                except Exception as e:
-                    fail += 1
-                    error_messages.append(f"{session_file}: Error getting entity - {str(e)}")
-                    logging.error(f"Error getting entity {target} for {session_file}: {str(e)}")
-                finally:
-                    if client:
-                        await client.disconnect()
-            except Exception as e:
-                fail += 1
-                error_messages.append(f"{session_file}: Error reading session - {str(e)}")
-                logging.error(f"Error reading session {session_file}: {str(e)}")
-            finally:
-                if client:
-                    await client.disconnect()
-        msg = (
-            f"Account report operation completed\n"
-            f"Target: {target} (ID: {target_id if target_id else 'Unknown'})\n"
-            f"Reason: {report_reasons[reason_key][0]}\n"
-            f"Type: {report_types[report_type]['name']}\n"
-            f"Accounts used: {len(sessions)}\n"
-            f"Reports per account: {count_per_account}\n"
-            f"Successful: {success}\n"
-            f"Failed: {fail}"
-        )
-        if error_messages:
-            msg += "\n\nErrors:\n" + "\n".join(f"- {err}" for err in error_messages)
-        await event.reply(msg)
-        await send_to_report_group(bot, "Report account", target, target_id, msg)
-
-    async def do_manual_report(event, state):
-        user_id = event.sender_id
-        target = state['target']
-        reason_key = state['reason_key']
-        reason = report_reasons[reason_key][1]
-        sessions = state['sessions'][:state['count']]
-        custom_text = state['custom_text']
-        success = 0
-        fail = 0
-        error_messages = []
-        target_id = None
-        for session_file in sessions:
-            is_shared = session_file in os.listdir(SHARED_SESSIONS_DIR)
-            path = os.path.join(SHARED_SESSIONS_DIR if is_shared else SESSIONS_DIR, session_file)
-            client = None
-            try:
-                with open(path, 'r') as f:
-                    session_str = f.read()
-                client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-                await client.start()
-                try:
-                    entity = await client.get_entity(target)
-                    target_id = entity.id
-                    try:
-                        await client(ReportPeerRequest(peer=entity, reason=reason, message=custom_text))
-                        success += 1
-                        await asyncio.sleep(120)
-                    except errors.FloodWaitError as e:
-                        fail += 1
-                        error_messages.append(f"{session_file}: Flood wait ({e.seconds} seconds)")
-                        logging.error(f"Flood wait error manual reporting {target} for {session_file}: {e.seconds} seconds")
-                    except Exception as e:
-                        fail += 1
-                        error_messages.append(f"{session_file}: Error manual reporting - {str(e)}")
-                        logging.error(f"Error manual reporting {target} for {session_file}: {str(e)}")
-                except errors.PeerIdInvalidError:
-                    fail += 1
-                    error_messages.append(f"{session_file}: Invalid user ID for {target}")
-                    logging.error(f"Invalid user ID {target} for {session_file}")
-                except Exception as e:
-                    fail += 1
-                    error_messages.append(f"{session_file}: Error getting entity - {str(e)}")
-                    logging.error(f"Error getting entity {target} for {session_file}: {str(e)}")
-                finally:
-                    if client:
-                        await client.disconnect()
-            except Exception as e:
-                fail += 1
-                error_messages.append(f"{session_file}: Error reading session - {str(e)}")
-                logging.error(f"Error reading session {session_file}: {str(e)}")
-            finally:
-                if client:
-                    await client.disconnect()
-        MANUAL_REPORT_DATES[user_id] = date.today()
-        save_data()
-        msg = (
-            f"Manual report operation completed\n"
-            f"Target: {target} (ID: {target_id if target_id else 'Unknown'})\n"
-            f"Reason: {report_reasons[reason_key][0]}\n"
-            f"Accounts used: {len(sessions)}\n"
-            f"Successful: {success}\n"
-            f"Failed: {fail}"
-        )
-        if error_messages:
-            msg += "\n\nErrors:\n" + "\n".join(f"- {err}" for err in error_messages)
-        await event.reply(msg)
-        await send_to_report_group(bot, "Manual report", target, target_id, msg)
-
-    async def notoreport_steps_handler(event, state):
-        user_id = event.sender_id
-        step = state.get('step')
-        if step == 'select_count':
-            try:
-                count = int(event.text.strip())
-                sessions = state.get('sessions', [])
-                if count < 1 or count > len(sessions):
-                    await event.reply(f"Number must be between 1 and {len(sessions)}. Try again:")
-                    return
-                state['count'] = count
-                state['step'] = 'enter_message'
-                await event.reply("Enter the message to send to @notoscam:")
-            except ValueError:
-                await event.reply("Enter a valid number:")
-        elif step == 'enter_message':
-            message = event.text.strip()
-            if not message:
-                await event.reply("Message cannot be empty. Try again:")
-                return
-            state['message'] = message
-            await event.reply("Sending messages to @notoscam... Please wait.")
-            await do_notoreport(event, state)
-            USER_STATE.pop(user_id, None)
-
-    async def do_notoreport(event, state):
-        user_id = event.sender_id
-        message = state['message']
-        sessions = state['sessions'][:state['count']]
-        success = 0
-        fail = 0
-        error_messages = []
-        for session_file in sessions:
-            is_shared = session_file in os.listdir(SHARED_SESSIONS_DIR)
-            path = os.path.join(SHARED_SESSIONS_DIR if is_shared else SESSIONS_DIR, session_file)
-            client = None
-            try:
-                with open(path, 'r') as f:
-                    session_str = f.read()
-                client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-                await client.start()
-                try:
-                    await client.send_message('notoscam', message)
-                    success += 1
-                    await asyncio.sleep(4)
-                except errors.FloodWaitError as e:
-                    fail += 1
-                    error_messages.append(f"{session_file}: Flood wait ({e.seconds} seconds)")
-                    logging.error(f"Flood wait error sending to @notoscam for {session_file}: {e.seconds} seconds")
-                except Exception as e:
-                    fail += 1
-                    error_messages.append(f"{session_file}: Error sending message - {str(e)}")
-                    logging.error(f"Error sending to @notoscam for {session_file}: {str(e)}")
-                finally:
-                    if client:
-                        await client.disconnect()
-            except Exception as e:
-                fail += 1
-                error_messages.append(f"{session_file}: Error reading session - {str(e)}")
-                logging.error(f"Error reading session {session_file}: {str(e)}")
-            finally:
-                if client:
-                    await client.disconnect()
-        msg = (
-            f"Send to @notoscam operation completed\n"
-            f"Accounts used: {len(sessions)}\n"
-            f"Successful: {success}\n"
-            f"Failed: {fail}"
-        )
-        if error_messages:
-            msg += "\n\nErrors:\n" + "\n".join(f"- {err}" for err in error_messages)
-        await event.reply(msg)
-        await send_to_report_group(bot, "Send to @notoscam", None, None, msg)
-
-    async def blackuser_steps_handler(event, state):
-        user_id = event.sender_id
-        step = state.get('step')
-        if step == 'select_count':
-            try:
-                count = int(event.text.strip())
-                sessions = state.get('sessions', [])
-                if count < 1 or count > len(sessions):
-                    await event.reply(f"Number must be between 1 and {len(sessions)}. Try again:")
-                    return
-                state['count'] = count
-                state['step'] = 'enter_username'
-                await event.reply("Enter the username to block (with @):")
-            except ValueError:
-                await event.reply("Enter a valid number:")
-        elif step == 'enter_username':
-            username = event.text.strip()
-            if not (username.startswith("@") and len(username) > 1):
-                await event.reply("Invalid username. Must start with @. Try again:")
-                return
-            state['username'] = username
-            await event.reply("Blocking user... Please wait.")
-            await do_blackuser(event, state)
-            USER_STATE.pop(user_id, None)
-
-    async def do_blackuser(event, state):
-        user_id = event.sender_id
-        username = state['username']
-        sessions = state['sessions'][:state['count']]
-        success = 0
-        fail = 0
-        error_messages = []
-        target_id = None
-        for session_file in sessions:
-            is_shared = session_file in os.listdir(SHARED_SESSIONS_DIR)
-            path = os.path.join(SHARED_SESSIONS_DIR if is_shared else SESSIONS_DIR, session_file)
-            client = None
-            try:
-                with open(path, 'r') as f:
-                    session_str = f.read()
-                client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-                await client.start()
-                try:
-                    entity = await client.get_entity(username)
-                    target_id = entity.id
-                    await client(BlockRequest(id=entity))
-                    success += 1
-                    await asyncio.sleep(4)
-                except errors.FloodWaitError as e:
-                    fail += 1
-                    error_messages.append(f"{session_file}: Flood wait ({e.seconds} seconds)")
-                    logging.error(f"Flood wait error blocking {username} for {session_file}: {e.seconds} seconds")
-                except Exception as e:
-                    fail += 1
-                    error_messages.append(f"{session_file}: Error blocking user - {str(e)}")
-                    logging.error(f"Error blocking {username} for {session_file}: {str(e)}")
-                finally:
-                    if client:
-                        await client.disconnect()
-            except Exception as e:
-                fail += 1
-                error_messages.append(f"{session_file}: Error reading session - {str(e)}")
-                logging.error(f"Error reading session {session_file}: {str(e)}")
-            finally:
-                if client:
-                    await client.disconnect()
-        msg = (
-            f"Block user operation completed\n"
-            f"Target: {username} (ID: {target_id if target_id else 'Unknown'})\n"
-            f"Accounts used: {len(sessions)}\n"
-            f"Successful: {success}\n"
-            f"Failed: {fail}"
-        )
-        if error_messages:
-            msg += "\n\nErrors:\n" + "\n".join(f"- {err}" for err in error_messages)
-        await event.reply(msg)
-        await send_to_report_group(bot, "Block user", username, target_id, msg)
-
-    async def reaction_steps_handler(event, state):
-        user_id = event.sender_id
-        step = state.get('step')
-        if step == 'select_count':
-            try:
-                count = int(event.text.strip())
-                sessions = state.get('sessions', [])
-                if count < 1 or count > len(sessions):
-                    await event.reply(f"Number must be between 1 and {len(sessions)}. Try again:")
-                    return
-                state['count'] = count
-                state['step'] = 'post_link'
-                await event.reply("Enter the post link (e.g., https://t.me/channel_name/123):")
-            except ValueError:
-                await event.reply("Enter a valid number:")
-        elif step == 'post_link':
-            post_link = event.text.strip()
-            if not (post_link.startswith("https://t.me/") or post_link.startswith("t.me/")):
-                await event.reply("Enter a valid post link (e.g., https://t.me/channel_name/123):")
-                return
-            state['post_link'] = post_link
-            buttons = []
-            row = []
-            for k in ['1', '2']:
-                row.append(create_colored_inline_button(reaction_options[k][1], bytes(k, 'utf-8'), 'primary', PREMIUM_EMOJIS['reaction']))
-            buttons.append(row)
-            buttons.append([create_colored_inline_button(reaction_options['3'][1], b'3', 'danger', PREMIUM_EMOJIS['dislike'])])
-            row = []
-            for k in ['4', '5']:
-                row.append(create_colored_inline_button(reaction_options[k][1], bytes(k, 'utf-8'), 'danger', PREMIUM_EMOJIS['reaction']))
-            buttons.append(row)
-            buttons.append([create_colored_inline_button(reaction_options['6'][1], b'6', 'warning', PREMIUM_EMOJIS['heart'])])
-            row = []
-            for k in ['7', '8']:
-                row.append(create_colored_inline_button(reaction_options[k][1], bytes(k, 'utf-8'), 'primary', PREMIUM_EMOJIS['heart']))
-            buttons.append(row)
-            buttons.append([create_colored_inline_button(reaction_options['random'][1], b'random', 'success', PREMIUM_EMOJIS['star'])])
-            keyboard_rows = build_inline_keyboard(buttons)
-            state['step'] = 'select_reaction'
-            await event.reply("Select reaction:", buttons=keyboard_rows)
-
-    async def do_reaction(event, state):
-        user_id = event.sender_id
-        post_link = state['post_link']
-        reaction = state['reaction']
-        sessions = state['sessions'][:state['count']]
-        success = 0
-        fail = 0
-        error_messages = []
-        channel_id = None
-        try:
-            parts = post_link.replace("https://t.me/", "").replace("t.me/", "").split("/")
-            if len(parts) < 2:
-                raise ValueError("Invalid post link")
-            channel = parts[0]
-            try:
-                msg_id = int(parts[1])
-            except ValueError:
-                raise ValueError("Post ID must be a number")
-            for session_file in sessions:
-                is_shared = session_file in os.listdir(SHARED_SESSIONS_DIR)
-                path = os.path.join(SHARED_SESSIONS_DIR if is_shared else SESSIONS_DIR, session_file)
-                client = None
-                try:
-                    with open(path, 'r') as f:
-                        session_str = f.read()
-                    client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-                    await client.start()
-                    try:
-                        entity = await client.get_entity("@" + channel if not channel.startswith("@") else channel)
-                        channel_id = entity.id
-                        if not await join_channel(client, entity, session_file):
-                            error_messages.append(f"{session_file}: Could not join channel for post {post_link}")
-                            fail += 1
-                            continue
-                        message = await client.get_messages(entity, ids=msg_id)
-                        if message is None:
-                            error_messages.append(f"{session_file}: Post not found or inaccessible for {post_link}")
-                            logging.error(f"Post not found or inaccessible {post_link} for {session_file}")
-                            fail += 1
-                            continue
-                        selected_reaction = reaction_options[reaction][0] if reaction != 'random' else random.choice([v[0] for v in reaction_options.values() if v[0] is not None])
-                        await client(SendReactionRequest(peer=entity, msg_id=msg_id, reaction=[selected_reaction]))
-                        success += 1
-                        await asyncio.sleep(4)
-                    except errors.FloodWaitError as e:
-                        error_messages.append(f"{session_file}: Flood wait ({e.seconds} seconds) for post {post_link}")
-                        logging.error(f"Flood wait error sending reaction for {post_link} for {session_file}: {e.seconds} seconds")
-                        fail += 1
-                    except Exception as e:
-                        error_messages.append(f"{session_file}: Error sending reaction for {post_link} - {str(e)}")
-                        logging.error(f"Error sending reaction for {post_link} for {session_file}: {str(e)}")
-                        fail += 1
-                    finally:
-                        if client:
-                            await client.disconnect()
-                except Exception as e:
-                    error_messages.append(f"{session_file}: Error reading session for post {post_link} - {str(e)}")
-                    logging.error(f"Error reading session {session_file} for post {post_link}: {str(e)}")
-                    fail += 1
-                finally:
-                    if client:
-                        await client.disconnect()
-        except Exception as e:
-            error_messages.append(f"Invalid post link {post_link}: {str(e)}")
-            logging.error(f"Invalid post link {post_link}: {str(e)}")
-            fail += 1
-        msg = (
-            f"Reaction operation completed\n"
-            f"Post: {post_link} (Channel ID: {channel_id if channel_id else 'Unknown'})\n"
-            f"Reaction: {reaction_options.get(reaction, ('', 'Random'))[1]}\n"
-            f"Accounts used: {len(sessions)}\n"
-            f"Successful: {success}\n"
-            f"Failed: {fail}"
-        )
-        if error_messages:
-            msg += "\n\nErrors:\n" + "\n".join(f"- {err}" for err in error_messages)
-        await event.reply(msg)
-        await send_to_report_group(bot, "Reaction", post_link, channel_id, msg)
-
-    async def do_startbot(event, state):
-        user_id = event.sender_id
-        target = state['target']
-        count = state['count']
-        sessions = state['sessions'][:count]
-        success = 0
-        fail = 0
-        error_messages = []
-        target_id = None
-        for session_file in sessions:
-            is_shared = session_file in os.listdir(SHARED_SESSIONS_DIR)
-            path = os.path.join(SHARED_SESSIONS_DIR if is_shared else SESSIONS_DIR, session_file)
-            client = None
-            try:
-                with open(path, 'r') as f:
-                    session_str = f.read()
-                client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-                await client.start()
-                try:
-                    if target.startswith("@"):
-                        entity = await client.get_entity(target)
-                    else:
-                        entity = await client.get_entity(target.replace("https://t.me/", "").replace("t.me/", ""))
-                    target_id = entity.id
-                    await client.send_message(entity, "/start")
-                    success += 1
-                    await asyncio.sleep(4)
-                except errors.FloodWaitError as e:
-                    fail += 1
-                    error_messages.append(f"{session_file}: Flood wait ({e.seconds} seconds)")
-                    logging.error(f"Flood wait error starting bot {target} for {session_file}: {e.seconds} seconds")
-                except Exception as e:
-                    fail += 1
-                    error_messages.append(f"{session_file}: Error starting bot - {str(e)}")
-                    logging.error(f"Error starting bot {target} for {session_file}: {str(e)}")
-                finally:
-                    if client:
-                        await client.disconnect()
-            except Exception as e:
-                fail += 1
-                error_messages.append(f"{session_file}: Error reading session - {str(e)}")
-                logging.error(f"Error reading session {session_file}: {str(e)}")
-            finally:
-                if client:
-                    await client.disconnect()
-        msg = (
-            f"Start bot operation completed\n"
-            f"Target: {target} (ID: {target_id if target_id else 'Unknown'})\n"
-            f"Accounts used: {len(sessions)}\n"
-            f"Successful: {success}\n"
-            f"Failed: {fail}"
-        )
-        if error_messages:
-            msg += "\n\nErrors:\n" + "\n".join(f"- {err}" for err in error_messages)
-        await event.reply(msg)
-        await send_to_report_group(bot, "Start bot", target, target_id, msg)
-
-    await bot.run_until_disconnected()
-
-
-if __name__ == '__main__':
-    asyncio.run(main())
+            await event.reply("Accounts are currently resting. Please 
